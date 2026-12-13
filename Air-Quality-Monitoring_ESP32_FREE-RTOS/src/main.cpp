@@ -118,6 +118,9 @@ ParameterConfig tempConfig     = {0, 0, 0, false, false, false, false, false};
 ParameterConfig humidityConfig = {0, 0, 0, false, false, false, false, false};
 ParameterConfig pressureConfig = {0, 0, 0, false, false, false, false, false};
 ParameterConfig aqiConfig      = {0, 0, 0, false, false, false, false, false};
+ParameterConfig timeConfig = {0, 0, 0, false, false, false, false, false};
+
+String time_str;
 
 // Current calibrated values (updated in data refresh task)
 int currentTempValue = 0;
@@ -153,7 +156,10 @@ char settingsPassword[PASSWORD_LENGTH + 1] = DEFAULT_SETTINGS_PASSWORD;
 // Page IDs
 #define PAGE_SETTINGS          0x01
 #define PAGE_ADVANCED_SETTINGS 0x0A
-#define PAGE_DASHBOARD         0x08
+#define PAGE_DASHBOARD_A         0x08
+#define PAGE_DASHBOARD_B         0x0c
+
+bool activeDashboardPage = true;  // true = A, false = B
 
 /* -------------------- VP ADDRESSES -------------------- */
 // DWIN RTC Register
@@ -446,6 +452,10 @@ void dwinUpdateRTC() {
     0x00        // End byte
   };
 
+  time_str = (rtcHour < 10 ? "0" : "") + String(rtcHour) + ":" +
+             (rtcMinute < 10 ? "0" : "") + String(rtcMinute);
+  Serial.printf("[RTC] Updated DWIN RTC: %s\n", time_str.c_str());
+
   if (xSemaphoreTake(dwinUartMutex, portMAX_DELAY) == pdTRUE) {
     DWIN_UART.write(frame, sizeof(frame));
     DWIN_UART.flush();
@@ -621,7 +631,7 @@ void rtcTask(void *pvParameters) {
                     rtcHour, rtcMinute, rtcSecond);
       // Navigate to dashboard page in every 2 minutes
       if(pageSwitched){
-        dwinSwitchPage(PAGE_DASHBOARD);
+        activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
         pageSwitched = false;
       }else pageSwitched++;
     }
@@ -719,7 +729,8 @@ typedef enum {
   PARAM_PRESSURE = 1,
   PARAM_TEMPERATURE = 2,
   PARAM_HUMIDITY = 3,
-  PARAM_AQI = 4
+  PARAM_AQI = 4,
+  PARAM_TIME = 5
 } ParameterType;
 
 typedef enum {
@@ -728,7 +739,9 @@ typedef enum {
   UNIT_MMH2O = 2,
   UNIT_RH = 4,
   UNIT_PA = 3,
-  UNIT_BLANK = 5
+  UNIT_AM = 5,
+  UNIT_PM = 6,
+  UNIT_BLANK = 7
 } UnitType;
 
 struct WidgetVPs {
@@ -749,7 +762,7 @@ const WidgetVPs widgets[4] = {
  * Set a widget.
  * data_str: data string (up to 4 chars), or NULL to fully clear data (all 0xFF)
  */
-void setWidget(uint8_t index, ParameterType param, UnitType unit, const char *data_str = "NaN", uint16_t alarm = 1) {
+void setWidget(uint8_t index, ParameterType param, UnitType unit, const char *data_str = "--", uint16_t alarm = 2) {
   if (index >= 4) return;
 
   const WidgetVPs &w = widgets[index];
@@ -769,7 +782,7 @@ void setWidget(uint8_t index, ParameterType param, UnitType unit, const char *da
 }
 
 void clearWidget(uint8_t index) {
-  setWidget(index, PARAM_BLANK, UNIT_BLANK, NULL, 1);  // NULL → all 0xFF
+  setWidget(index, PARAM_BLANK, UNIT_BLANK, NULL, 2);  // NULL → all 0xFF
 }
 
 /* -------------------- STATE VARIABLES -------------------- */
@@ -777,9 +790,11 @@ bool tempEnabled = false;
 bool pressureEnabled = false;
 bool humidityEnabled = false;
 bool aqiEnabled = false;
+bool timeEnabled = false;
 
 UnitType tempUnit = UNIT_C;         // Default °C
 UnitType pressureUnit = UNIT_PA; // Default Pa
+UnitType timeUnit = UNIT_BLANK; // Default AM
 
 ParameterType shownInWidget[4] = {PARAM_BLANK, PARAM_BLANK, PARAM_BLANK, PARAM_BLANK};
 
@@ -793,6 +808,14 @@ void refreshDashboard() {
   if (humidityEnabled) enabledParams[count++] = PARAM_HUMIDITY;
   if (aqiEnabled) enabledParams[count++] = PARAM_AQI;
 
+  if (count <= 3) {
+    timeEnabled = true;
+    enabledParams[count++] = PARAM_TIME;
+  }
+  else {
+    timeEnabled = false;
+  }
+
   for (uint8_t i = 0; i < 4; i++) {
     if (i < count) {
       ParameterType param = enabledParams[i];
@@ -803,10 +826,11 @@ void refreshDashboard() {
         case PARAM_PRESSURE:    unit = pressureUnit; break;
         case PARAM_HUMIDITY:    unit = UNIT_RH; break;
         case PARAM_AQI:         unit = UNIT_BLANK; break;
+        case PARAM_TIME:        unit = timeUnit; break;
         default:                unit = UNIT_BLANK;
       }
 
-      setWidget(i, param, unit, "NaN");  // Initial "NaN" until refresh
+      setWidget(i, param, unit, "--");  // Initial "--" until refresh
       shownInWidget[i] = param;
     } else {
       clearWidget(i);
@@ -911,6 +935,8 @@ bool shouldShowAlarm(ParameterType param) {
       return humidityConfig.alarmActive && !humidityConfig.alarmAcknowledged;
     case PARAM_AQI:         
       return aqiConfig.alarmActive && !aqiConfig.alarmAcknowledged;
+    case PARAM_TIME:
+      return timeConfig.alarmActive && !timeConfig.alarmAcknowledged;
     default:                
       return false;
   }
@@ -937,7 +963,7 @@ void alarmBlinkTask(void *pvParameters) {
       
       if (param == PARAM_BLANK) {
         // No parameter in this widget, ensure alarm is off
-        dwinSendVP_u16(widgets[i].alarmVp, 1);
+        dwinSendVP_u16(widgets[i].alarmVp, 2);
         continue;
       }
       
@@ -945,12 +971,12 @@ void alarmBlinkTask(void *pvParameters) {
       
       if (showAlarm) {
         // Alarm active and not acknowledged - blink (0 = red line visible, 1 = no red line)
-        uint16_t alarmValue = alarmBlinkState ? 1 : 0;
+        uint16_t alarmValue = alarmBlinkState ? 2 : 0;
         dwinSendVP_u16(widgets[i].alarmVp, alarmValue);
         anyAlarmShowing = true;
       } else {
         // Alarm not active or acknowledged - ensure alarm is off (no red line)
-        dwinSendVP_u16(widgets[i].alarmVp, 1);
+        dwinSendVP_u16(widgets[i].alarmVp, 2);
       }
     }
     
@@ -1565,11 +1591,11 @@ void modbusTask(void *pvParameters) {
 /* -------------------- SENSOR READING & DATA REFRESH TASK -------------------- */
 void dwinDataRefreshTask(void *pvParameters) {
   while (1) {
-    // Default to NaN (invalid data)
-    String temp_str = "NaN";
-    String hum_str  = "NaN";
-    String aqi_str  = "NaN";
-    String pres_str = "NaN";
+    // Default to "--" (invalid data)
+    String temp_str = "--";
+    String hum_str  = "--";
+    String aqi_str  = "--";
+    String pres_str = "--";
 
     // Reset data valid flags
     tempConfig.dataValid = false;
@@ -1669,16 +1695,17 @@ void dwinDataRefreshTask(void *pvParameters) {
         case PARAM_PRESSURE:    data_str = pres_str; break;
         case PARAM_HUMIDITY:    data_str = hum_str;  break;
         case PARAM_AQI:         data_str = aqi_str;  break;
+        case PARAM_TIME:        data_str = time_str; break;
         default: continue;
       }
 
-      uint8_t dataBytes[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+      uint8_t dataBytes[9] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
       size_t len = data_str.length();
-      if (len > 4) len = 4;
+      if (len > 9) len = 9;  // Limit to 9 characters for safety
       for (size_t j = 0; j < len; j++) {
         dataBytes[j] = data_str.charAt(j);
       }
-      dwinSendVP(widgets[i].dataVp, dataBytes, 4);
+      dwinSendVP(widgets[i].dataVp, dataBytes, 9);
     }
 
     // Update MODBUS input registers with latest sensor data
@@ -1741,6 +1768,10 @@ void handleIntVP(uint16_t vp, uint16_t value) {
       aqiEnabled = (value == 0);
       changed = true;
       needsSave = true;
+      break;
+    case 0x5161: // Back to Dashboard Button
+      Serial.println("[NAV] Back to Dashboard button pressed");
+      activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
       break;
     
     // Alarm Acknowledge Button
@@ -2178,6 +2209,27 @@ void setup() {
 }
 
 /* -------------------- ARDUINO LOOP -------------------- */
-void loop() {
+void loop()
+{
   vTaskDelay(pdMS_TO_TICKS(1000));
+  if (Serial.available())
+  {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd.equalsIgnoreCase("reset"))
+    {
+      Serial.println("[CMD] Factory reset command received");
+      factoryReset();
+    }
+    else if (cmd.equalsIgnoreCase("reboot"))
+    {
+      Serial.println("[CMD] Reboot command received");
+      resetDisplay();
+      ESP.restart();
+    }
+    else
+    {
+      Serial.printf("[CMD] Unknown command: %s\n", cmd.c_str());
+    }
+  }
 }
