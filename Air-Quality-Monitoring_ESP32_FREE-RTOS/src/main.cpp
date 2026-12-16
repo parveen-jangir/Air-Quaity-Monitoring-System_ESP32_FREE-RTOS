@@ -808,6 +808,13 @@ void refreshDashboard() {
   if (humidityEnabled) enabledParams[count++] = PARAM_HUMIDITY;
   if (aqiEnabled) enabledParams[count++] = PARAM_AQI;
 
+  if(count <= 2) {
+    activeDashboardPage = false;  // Show Dashboard B
+  }
+  else {
+    activeDashboardPage = true; // Show Dashboard A
+  }
+
   if (count <= 3) {
     timeEnabled = true;
     enabledParams[count++] = PARAM_TIME;
