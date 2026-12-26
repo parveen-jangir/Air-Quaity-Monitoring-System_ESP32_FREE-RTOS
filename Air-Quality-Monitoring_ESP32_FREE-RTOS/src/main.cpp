@@ -142,8 +142,11 @@ uint8_t rtcHour   = 0;    // 00:xx
 uint8_t rtcMinute = 0;    // xx:00
 uint8_t rtcSecond = 0;    // xx:xx:00
 
-// Mutex for RTC variables (accessed by multiple tasks)
+// Mutex for the RTC variables and the DS3231 itself (accessed by multiple tasks)
 SemaphoreHandle_t rtcMutex;
+
+// Last minute already shown on the display (used by rtcTask)
+volatile uint8_t lastShownMinute = 0;
 
 /* -------------------- PASSWORD CONFIGURATION -------------------- */
 #define DEFAULT_SETTINGS_PASSWORD   "123456"
@@ -164,6 +167,9 @@ char settingsPassword[PASSWORD_LENGTH + 1] = DEFAULT_SETTINGS_PASSWORD;
 uint8_t activeDashboardPage = 1;  
 
 void dwinSwitchPage(uint8_t pageId);
+void refreshDashboard();
+bool readRTCLocked();
+bool writeRTCLocked();
 
 void switchDashboardPage(uint8_t pageId)
 {
@@ -520,18 +526,23 @@ bool parseDateInput(const char *text) {
     return false;
   }
 
-  // Update RTC variables with mutex protection
+  // Update RTC variables and the RTC module with mutex protection
+  bool saved = false;
   if (xSemaphoreTake(rtcMutex, portMAX_DELAY) == pdTRUE) {
+    readRTCLocked();  // Get the current time, so only the date changes
     rtcYear = yearOffset;
     rtcMonth = month;
     rtcDay = day;
+    saved = writeRTCLocked();
     xSemaphoreGive(rtcMutex);
   }
+  if (!saved) return false;
 
   Serial.printf("[RTC] Date set to: %02d/%02d/%04d\n", rtcDay, rtcMonth, 2000 + rtcYear);
   
   // Immediately update display
   dwinUpdateRTC();
+  refreshDashboard();  // Refresh dashboard to reflect new date
   
   return true;
 }
@@ -558,33 +569,80 @@ bool parseTimeInput(const char *text) {
     return false;
   }
 
-  // Update RTC variables with mutex protection
+  // Update RTC variables and the RTC module with mutex protection
+  bool saved = false;
   if (xSemaphoreTake(rtcMutex, portMAX_DELAY) == pdTRUE) {
+    readRTCLocked();  // Get the current date, so only the time changes
     rtcHour = hour;
     rtcMinute = minute;
     rtcSecond = 0;  // Reset seconds to 0
+    saved = writeRTCLocked();
+    lastShownMinute = rtcMinute;  // Display is updated below
     xSemaphoreGive(rtcMutex);
   }
+  if (!saved) return false;
 
   Serial.printf("[RTC] Time set to: %02d:%02d:00\n", rtcHour, rtcMinute);
   
   // Immediately update display
   dwinUpdateRTC();
-  
+  refreshDashboard();  // Refresh dashboard to reflect new time
   return true;
 }
 
-// Refresh RTC varialbles
-void refreshRTC(){
-    if (xSemaphoreTake(rtcMutex, portMAX_DELAY) == pdTRUE) {
-      rtcYear = rtc.year();
-      rtcMonth = rtc.month();
-      rtcDay = rtc.day();
-      rtcHour = rtc.hour();
-      rtcMinute = rtc.minute();
-      rtcSecond = rtc.second();
-      xSemaphoreGive(rtcMutex);
-    }
+// Day of week for the DS3231: 1 = Sunday ... 7 = Saturday
+uint8_t getDayOfWeek(uint8_t day, uint8_t month, uint8_t year) {
+  static const uint8_t t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  uint16_t y = 2000 + year;
+  if (month < 3) y--;
+  return (y + y / 4 - y / 100 + y / 400 + t[month - 1] + day) % 7 + 1;
+}
+
+// Copy the RTC module time into the variables. Caller must hold rtcMutex.
+bool readRTCLocked() {
+  if (!rtcInit) return false;
+
+  // Keep the previous values if the read fails or returns garbage
+  if (!rtc.refresh()) return false;
+  if (rtc.month() < 1 || rtc.month() > 12 || rtc.day() < 1 || rtc.day() > 31 ||
+      rtc.hour() > 23 || rtc.minute() > 59 || rtc.second() > 59) return false;
+
+  rtcYear = rtc.year();
+  rtcMonth = rtc.month();
+  rtcDay = rtc.day();
+  rtcHour = rtc.hour();
+  rtcMinute = rtc.minute();
+  rtcSecond = rtc.second();
+  return true;
+}
+
+// Write the variables into the RTC module. Caller must hold rtcMutex.
+bool writeRTCLocked() {
+  if (!rtcInit) return true;  // No module: time is kept in software only
+
+  // rtc.set() reports no errors, so check that the module answers first
+  Wire.beginTransmission(RTC_I2C_ADDRESS);
+  if (Wire.endTransmission() != 0) {
+    Serial.println("[RTC] Write failed: DS3231 not responding");
+    return false;
+  }
+
+  rtc.set(rtcSecond, rtcMinute, rtcHour,
+          getDayOfWeek(rtcDay, rtcMonth, rtcYear),
+          rtcDay, rtcMonth, rtcYear);
+  rtc.lostPowerClear();  // Time is valid again
+  Serial.println("[RTC] DS3231 updated");
+  return true;
+}
+
+// Refresh RTC variables from the module
+bool refreshRTC() {
+  bool ok = false;
+  if (xSemaphoreTake(rtcMutex, portMAX_DELAY) == pdTRUE) {
+    ok = readRTCLocked();
+    xSemaphoreGive(rtcMutex);
+  }
+  return ok;
 }
 
 // Initialize RTC DS3231
@@ -646,16 +704,21 @@ void rtcTick() {
 
 /* -------------------- RTC TASK -------------------- */
 void rtcTask(void *pvParameters) {
+  lastShownMinute = rtcMinute;  // setup() has already shown this minute
+
   while (1) {
     
-    if(!rtcInit) rtcTick(); // Tick every second if RTC module not present (keep time in software)
+    if (rtcInit) refreshRTC();  // Time comes from the RTC module
+    else rtcTick();             // No module: keep time in software
     
-    // Update display every minute (when seconds == 0)
-    if (rtcSecond == 0) {
+    // Update display whenever the minute changes
+    if (rtcMinute != lastShownMinute) {
+      lastShownMinute = rtcMinute;
       dwinUpdateRTC();
       Serial.printf("[RTC] %02d/%02d/%04d %02d:%02d:%02d\n", 
                     rtcDay, rtcMonth, 2000 + rtcYear, 
                     rtcHour, rtcMinute, rtcSecond);
+      refreshDashboard();  // Refresh dashboard to reflect new time
       // Navigate to dashboard page in every 2 minutes
       if(pageSwitched){
         // activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
@@ -1717,15 +1780,6 @@ void dwinDataRefreshTask(void *pvParameters) {
       }
     }
 
-    // -------- DS3231: Time --------
-    if(rtcInit){
-      rtc.refresh();
-      float tempC = rtc.temp();
-      tempC /= 100;
-      Serial.printf("[%02d:%02d][RTC] Temperature: %.2f °C\n", rtcMinute, rtcSecond, tempC);
-      refreshRTC();
-    }
-
     // Check alarms for each parameter
     tempConfig.alarmActive = checkAlarmCondition(currentTempValue, &tempConfig);
     humidityConfig.alarmActive = checkAlarmCondition(currentHumidityValue, &humidityConfig);
@@ -2226,6 +2280,17 @@ void setup() {
   }
   Serial.println("[OK] RTC mutex created");
 
+  // Load date and time from the RTC module
+  if (rtcInit) {
+    if (!refreshRTC()) {
+      Serial.println("[ERROR] Could not read time from DS3231");
+    } else if (rtc.lostPower()) {
+      Serial.println("[WARN] DS3231 lost power - set date and time from the display");
+    } else {
+      Serial.println("[OK] Date and time loaded from DS3231");
+    }
+  }
+
   // Sync all settings to DWIN display
   syncSettingsToDwin();
   
@@ -2236,7 +2301,7 @@ void setup() {
   xTaskCreate(dwinRxTask, "DWIN_RX", 4096, NULL, 2, NULL);
   xTaskCreate(dwinDataRefreshTask, "DWIN_REFRESH", 4096, NULL, 2, NULL);
   xTaskCreate(alarmBlinkTask, "ALARM_BLINK", 2048, NULL, 1, NULL);
-  xTaskCreate(rtcTask, "RTC_TASK", 2048, NULL, 1, NULL);
+  xTaskCreate(rtcTask, "RTC_TASK", 4096, NULL, 1, NULL);
   Serial.println("[OK] FreeRTOS tasks created");
 
   // Send initial date/time to display
