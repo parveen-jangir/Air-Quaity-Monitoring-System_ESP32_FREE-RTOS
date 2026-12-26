@@ -156,10 +156,37 @@ char settingsPassword[PASSWORD_LENGTH + 1] = DEFAULT_SETTINGS_PASSWORD;
 // Page IDs
 #define PAGE_SETTINGS          0x01
 #define PAGE_ADVANCED_SETTINGS 0x0A
-#define PAGE_DASHBOARD_A         0x08
-#define PAGE_DASHBOARD_B         0x0c
+#define PAGE_DASHBOARD_A         0x08 //Four Widget
+#define PAGE_DASHBOARD_B         0x0c //Two Widget
+#define PAGE_DASHBOARD_C         0x0d //One Widget
+#define PAGE_DASHBOARD_D         0x0e //Three Widget
 
-bool activeDashboardPage = true;  // true = A, false = B
+uint8_t activeDashboardPage = 1;  
+
+void dwinSwitchPage(uint8_t pageId);
+
+void switchDashboardPage(uint8_t pageId)
+{
+  switch (pageId)
+  {
+  case 1:
+    dwinSwitchPage(PAGE_DASHBOARD_C);
+    break;
+  case 2:
+    dwinSwitchPage(PAGE_DASHBOARD_B);
+    break;
+  case 3:
+    dwinSwitchPage(PAGE_DASHBOARD_D);
+    break;
+  case 4:
+    dwinSwitchPage(PAGE_DASHBOARD_A);
+    break;
+  
+  default:
+    dwinSwitchPage(PAGE_DASHBOARD_C);
+    break;
+  }
+}
 
 /* -------------------- VP ADDRESSES -------------------- */
 // DWIN RTC Register
@@ -631,7 +658,8 @@ void rtcTask(void *pvParameters) {
                     rtcHour, rtcMinute, rtcSecond);
       // Navigate to dashboard page in every 2 minutes
       if(pageSwitched){
-        activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
+        // activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
+        switchDashboardPage(activeDashboardPage);
         pageSwitched = false;
       }else pageSwitched++;
     }
@@ -807,21 +835,28 @@ void refreshDashboard() {
   if (pressureEnabled) enabledParams[count++] = PARAM_PRESSURE;
   if (humidityEnabled) enabledParams[count++] = PARAM_HUMIDITY;
   if (aqiEnabled) enabledParams[count++] = PARAM_AQI;
+  if (timeEnabled) enabledParams[count++] = PARAM_TIME;
 
-  if(count <= 2) {
-    activeDashboardPage = false;  // Show Dashboard B
-  }
-  else {
-    activeDashboardPage = true; // Show Dashboard A
+  // if(count <= 2) {
+  //   activeDashboardPage = false;  // Show Dashboard B
+  // }
+  // else {
+  //   activeDashboardPage = true; // Show Dashboard A
+  // }
+  
+  activeDashboardPage = count;
+
+  if(activeDashboardPage == 0) {
+    activeDashboardPage = 1;
   }
 
-  if (count <= 3) {
-    timeEnabled = true;
-    enabledParams[count++] = PARAM_TIME;
-  }
-  else {
-    timeEnabled = false;
-  }
+  // if (count <= 3) {
+  //   timeEnabled = true;
+  //   enabledParams[count++] = PARAM_TIME;
+  // }
+  // else {
+  //   timeEnabled = false;
+  // }
 
   for (uint8_t i = 0; i < 4; i++) {
     if (i < count) {
@@ -1007,6 +1042,7 @@ void saveAllSettingsToEEPROM() {
   preferences.putBool("humEn", humidityEnabled);
   preferences.putBool("presEn", pressureEnabled);
   preferences.putBool("aqiEn", aqiEnabled);
+  preferences.putBool("timeEn", timeEnabled);
   
   // Units
   preferences.putUChar("tempUnit", (uint8_t)tempUnit);
@@ -1062,7 +1098,7 @@ void loadAllSettingsFromEEPROM() {
   humidityEnabled = preferences.getBool("humEn", false);
   pressureEnabled = preferences.getBool("presEn", false);
   aqiEnabled = preferences.getBool("aqiEn", false);
-  
+  timeEnabled = preferences.getBool("timeEn", false);
   // Units
   tempUnit = (UnitType)preferences.getUChar("tempUnit", tempUnit);
   pressureUnit = (UnitType)preferences.getUChar("presUnit", pressureUnit);
@@ -1114,6 +1150,8 @@ void loadAllSettingsFromEEPROM() {
                 pressureEnabled ? "ON" : "OFF", pressureUnit, pressureConfig.offset);
   Serial.printf("  AQI: %s, Offset: %d\n", 
                 aqiEnabled ? "ON" : "OFF", aqiConfig.offset);
+  Serial.printf("  Time: %s\n", 
+                timeEnabled ? "ON" : "OFF");
   Serial.printf("  Buzzer: %s, MODBUS: %s\n", 
                 buzzerEnabled ? "ON" : "OFF", modbusEnabled ? "ON" : "OFF");
 }
@@ -1130,6 +1168,8 @@ void syncSettingsToDwin() {
   dwinSendVP_u16(0x5121, pressureEnabled ? 0 : 1);
   vTaskDelay(pdMS_TO_TICKS(20));
   dwinSendVP_u16(0x5141, aqiEnabled ? 0 : 1);
+  vTaskDelay(pdMS_TO_TICKS(20));
+  dwinSendVP_u16(0x5560, timeEnabled ? 0 : 1);
   vTaskDelay(pdMS_TO_TICKS(20));
   
   // Units
@@ -1776,9 +1816,15 @@ void handleIntVP(uint16_t vp, uint16_t value) {
       changed = true;
       needsSave = true;
       break;
+    case 0x5560:  // Time
+      timeEnabled = (value == 0);
+      changed = true;
+      needsSave = true;
+      break;
     case 0x5161: // Back to Dashboard Button
       Serial.println("[NAV] Back to Dashboard button pressed");
-      activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
+      switchDashboardPage(activeDashboardPage);
+      // activeDashboardPage ? dwinSwitchPage(PAGE_DASHBOARD_A) : dwinSwitchPage(PAGE_DASHBOARD_B);
       break;
     
     // Alarm Acknowledge Button
