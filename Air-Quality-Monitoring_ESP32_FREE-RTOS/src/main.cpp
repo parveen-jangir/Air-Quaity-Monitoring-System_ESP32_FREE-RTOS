@@ -1074,7 +1074,7 @@ void alarmBlinkTask(void *pvParameters) {
       
       bool showAlarm = shouldShowAlarm(param);
       
-      if (showAlarm) {
+      if (showAlarm && buzzerEnabled) {
         // Alarm active and not acknowledged - blink (0 = red line visible, 1 = no red line)
         uint16_t alarmValue = alarmBlinkState ? 2 : 0;
         dwinSendVP_u16(widgets[i].alarmVp, alarmValue);
